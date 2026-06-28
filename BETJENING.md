@@ -133,3 +133,4 @@ Nulstiller: gains, adaptiv trim og gyro-kalibrering.
 
 **Autopilot holder forkert kurs**
 → Deaktivér, ret kursen manuelt i STANDBY, aktivér igen
+→ GPS-trim korrigerer gradvist gyro-drift — virker bedst med stabilt GPS-fix

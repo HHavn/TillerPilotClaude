@@ -236,6 +236,7 @@ Boot-rækkefølge: `loadCalibration()` → `loadPDGains()` → GPS-task start.
 | 1 — HW | Færdig | Gyro, motor, knapper, ror dead reckoning, LED, boot-kalibrering |
 | 2 — GPS | Færdig | AT+CGNSSINFO, Core 0 task, COG stabilitetscheck |
 | 3 — State machine | Færdig | STANDBY/AKTIV, LED mønstre, knap-timing |
-| 4 — PD | Færdig | Sensor fusion, PD-regulator, gain scheduling, PD-menu, NVS |
+| 4 — PD | Færdig | PD-regulator, gain scheduling, PD-menu, NVS |
 | 5 — Adaptiv PD | Færdig | gainTrim, 10 sek analyse, NVS gem |
-| 6 — Systemtest | Udestår | Sejlads-test, gain-tuning |
+| 6 — GPS trim | Færdig | headingDiff, 10 sek trim-cyklus, nudge-kompensation |
+| 7 — Systemtest | Udestår | Sejlads-test, gain-tuning, trim-faktor validering |

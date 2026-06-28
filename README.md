@@ -1,6 +1,6 @@
 # TillerPilotClaude
 
-ESP32 tiller autopilot til 8m sejlbåd. DC-motor på tillerarm holder kurs via PD-regulator med sensor fusion (gyro + GPS).
+ESP32 tiller autopilot til 8m sejlbåd. DC-motor på tillerarm holder kurs via PD-regulator. Heading beregnes fra gyro; GPS trimmer driften periodisk.
 
 ---
 
@@ -42,7 +42,7 @@ motorStop() // UD=LOW,  IND=HIGH → stop
 
 - Enkelt `.ino`-fil
 - FreeRTOS: **Core 0** = `gpsTask` (AT-kommandoer, COG/SOG parsing)
-- **Core 1** = main loop (gyro, PD, motor, LED, knapper)
+- **Core 1** = main loop (gyro, GPS trim, PD, motor, LED, knapper)
 - `xSemaphoreCreateMutex()` beskytter delt `GpsData`-struct
 
 ---
@@ -51,23 +51,30 @@ motorStop() // UD=LOW,  IND=HIGH → stop
 
 - **Kompas-korrekt**: styrbord-drej = stigende heading
 - Gyro-integration: `heading -= yawRate * dt` (gyro Z negativ ved styrbord)
-- Heading starter ved 0° (relativ) og konvergerer mod sand GPS-kurs over ~10–15 sek
+- Heading er ren gyro — starter ved 0° (relativ) og drifter langsomt over tid
 
 ---
 
-## Sensor Fusion
+## GPS Trim
 
-Komplementært filter, alpha = 0.98:
+Korrigerer gyro-drift uden at blande GPS direkte ind i heading-beregningen:
 
 ```
-headingGyro = heading - yawRate * dt
-heading     = 0.98 * headingGyro + 0.02 * COG   (kun når cogStable)
-gpsDelta    = heading - headingGyro
+Ved første valid GPS i AKTIV:
+  headingDiff = normalizeAngle(gps.cog - heading)
+
+Hvert 10 sek (med valid GPS):
+  currentDiff = normalizeAngle(gps.cog - heading)
+  trimValue   = normalizeAngle(headingDiff - currentDiff)
+  heading    -= 0.2 * trimValue
+  headingDiff = normalizeAngle(gps.cog - heading)
 ```
 
-GPS bruges kun når: fix gyldigt + SOG > 0.5 kn + COG stabil ±5° i 10 sek (`cogStable`).
+- GPS mistes → `headingDiffValid = false` → ny reference ved næste GPS fix
+- Nudge `+`: `targetHeading += 2`, `headingDiff -= 2`
+- Nudge `-`: `targetHeading -= 2`, `headingDiff += 2`
 
-**GPS-kompensation i AKTIV:** `gpsDelta` lægges løbende til `targetHeading` så PD ikke opfatter GPS-referenceskift som kursfejl. Båden holder sin kurs mens heading gradvist refereres til sand kompaskurs.
+`normalizeAngle()` håndterer wrap ved 0°/360°.
 
 ---
 
@@ -211,7 +218,9 @@ Trigger: begge knapper 8 sek
 [GPS]    Fix  Lat:55.12345 Lon:10.12345 COG:182.3* SOG:3.2kn Sats:8
 [NAV]    Kurs: 182.1  Ror: +3.2  Temp:24.1C  GPS:FIX COG:182.3 SOG:3.2kn
 [MODE]   AKTIV  Målkurs: 182.1°
+[TRIM]   Init: GPS:182.3  heading:180.1  diff:2.2°
 [NAV]    Målkurs SB → 184.1°
+[TRIM]   trimValue:1.20°  trim:0.24°  heading→180.4°
 [ADAPT]  RMS:2.3°  Kryds:0.12/s  Trim:1.00
 [PD]     Gemt: KP 0.80-1.60  KD 0.50-1.10  KR 0.20-0.40
 [RESET]  Factory reset — sletter NVS...
