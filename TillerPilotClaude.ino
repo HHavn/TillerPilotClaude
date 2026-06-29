@@ -58,6 +58,7 @@ float         rudder       = 0.0f;
 bool          motorOn      = false;
 bool          motorDir     = false;
 unsigned long lastMs       = 0;
+bool          gyroOk       = true;
 
 // PD gain scheduling — trinløs interpolation med SOG
 #define SCHED_SOG_LO  1.5f
@@ -125,10 +126,15 @@ void readRaw(int16_t &x, int16_t &y, int16_t &z) {
   Wire.beginTransmission(GYRO_ADDR);
   Wire.write(OUT_X_L | 0x80);
   Wire.endTransmission(false);
-  Wire.requestFrom((uint8_t)GYRO_ADDR, (uint8_t)6);
-  x = Wire.read() | (Wire.read() << 8);
-  y = Wire.read() | (Wire.read() << 8);
-  z = Wire.read() | (Wire.read() << 8);
+  if (Wire.requestFrom((uint8_t)GYRO_ADDR, (uint8_t)6) < 6) {
+    gyroOk = false; x = y = z = 0; return;
+  }
+  uint8_t buf[6];
+  for (int i = 0; i < 6; i++) buf[i] = Wire.read();
+  x = (int16_t)(buf[0] | (buf[1] << 8));
+  y = (int16_t)(buf[2] | (buf[3] << 8));
+  z = (int16_t)(buf[4] | (buf[5] << 8));
+  gyroOk = true;
 }
 float readTempC() {
   Wire.beginTransmission(GYRO_ADDR);
@@ -418,9 +424,9 @@ void printStatus() {
   GpsData g;
   if (xSemaphoreTake(gpsMutex, 0) == pdTRUE) { g = gpsData; xSemaphoreGive(gpsMutex); }
 
-  Serial.printf("[NAV] Kurs:%6.1f  Ror:%+5.1f  Temp:%.1fC  GPS:%s COG:%.1f SOG:%.1fkn\n",
+  Serial.printf("[NAV] Kurs:%6.1f  Ror:%+5.1f  Temp:%.1fC  GPS:%s COG:%.1f SOG:%.1fkn  Gyro:%s\n",
     heading, rudder, readTempC(),
-    g.valid ? "FIX" : "---", g.cog, g.sog);
+    g.valid ? "FIX" : "---", g.cog, g.sog, gyroOk ? "OK" : "ERR");
 }
 
 // ── PD regulator ──────────────────────────────────────────────────────────────
@@ -742,8 +748,16 @@ void updateGpsTrim() {
 
 // ── Heading (gyro only) ───────────────────────────────────────────────────────
 void updateHeading(float dt) {
+  if (!gyroOk) {
+    Wire.end();
+    Wire.begin(21, 22);
+    writeReg(CTRL_REG1, 0x0F);
+    Serial.println("[GYRO] I2C fejl — re-init");
+    return;
+  }
   int16_t x, y, z;
   readRaw(x, y, z);
+  if (!gyroOk) return;
   float yawRate = (z - offsetZ) * 0.00875f;
   heading -= yawRate * dt;
   if (heading >= 360.0f) heading -= 360.0f;
