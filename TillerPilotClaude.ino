@@ -519,6 +519,7 @@ void setState(AppState s) {
   if (s == AKTIV) {
     targetHeading    = heading;
     lastError        = 0.0f;
+    rudder           = 0.0f;
     pdActive         = true;
     headingDiffValid = false;
     gpsTrimLastMs    = 0;
