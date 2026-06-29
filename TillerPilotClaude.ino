@@ -478,7 +478,7 @@ float normalizeAngle(float a) {
 void updatePD(float dt) {
   float error = normalizeAngle(targetHeading - heading);
   static unsigned long motorStartMs = 0;
-  bool minDone = !motorOn || (millis() - motorStartMs >= 1000UL);
+  bool minDone = !motorOn || (millis() - motorStartMs >= 200UL);
 
   if (fabsf(error) < PD_DEADZONE && minDone) {
     motorStop();
@@ -502,13 +502,11 @@ void updatePD(float dt) {
   lastError = error;
 
   if (output > 0 && rudder < RUDDER_MAX) {
-    if (!motorOn || (!motorDir && minDone)) {
-      motorStartMs = millis(); motorUD();
-    }
+    if (!motorOn) motorStartMs = millis();
+    motorUD();
   } else if (output < 0 && rudder > -RUDDER_MAX) {
-    if (!motorOn || (motorDir && minDone)) {
-      motorStartMs = millis(); motorIND();
-    }
+    if (!motorOn) motorStartMs = millis();
+    motorIND();
   } else if (minDone) {
     motorStop();
   }
@@ -643,7 +641,7 @@ void handleButtons() {
   }
 
   if (both)        { motorStop(); return; }
-  if (awaitRelease) { if (!b1 && !b2) awaitRelease = false; motorStop(); return; }
+  if (awaitRelease) { if (!b1 && !b2) awaitRelease = false; if (appState == STANDBY) motorStop(); return; }
 
   if (appState == STANDBY) {
     if      (b1 && !b2) motorIND();
