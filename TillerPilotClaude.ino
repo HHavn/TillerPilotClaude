@@ -749,10 +749,15 @@ void updateGpsTrim() {
 // ── Heading (gyro only) ───────────────────────────────────────────────────────
 void updateHeading(float dt) {
   if (!gyroOk) {
+    static unsigned long lastGyroErr = 0;
+    unsigned long now = millis();
     Wire.end();
     Wire.begin(21, 22);
     writeReg(CTRL_REG1, 0x0F);
-    Serial.println("[GYRO] I2C fejl — re-init");
+    if (now - lastGyroErr >= 5000) {
+      Serial.println("[GYRO] I2C fejl — re-init");
+      lastGyroErr = now;
+    }
     return;
   }
   int16_t x, y, z;
