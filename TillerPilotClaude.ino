@@ -502,11 +502,13 @@ void updatePD(float dt) {
   lastError = error;
 
   if (output > 0 && rudder < RUDDER_MAX) {
-    if (!motorOn) motorStartMs = millis();
-    motorUD();
+    if (!motorOn || (!motorDir && minDone)) {
+      motorStartMs = millis(); motorUD();
+    }
   } else if (output < 0 && rudder > -RUDDER_MAX) {
-    if (!motorOn) motorStartMs = millis();
-    motorIND();
+    if (!motorOn || (motorDir && minDone)) {
+      motorStartMs = millis(); motorIND();
+    }
   } else if (minDone) {
     motorStop();
   }
@@ -697,6 +699,10 @@ void updateMotor(float dt) {
     float delta = RUDDER_RATE * dt;
     rudder += motorDir ? delta : -delta;
     rudder = constrain(rudder, -RUDDER_MAX, RUDDER_MAX);
+  } else if (pdActive) {
+    float decay = 1.5f * dt;
+    if (fabsf(rudder) <= decay) rudder = 0.0f;
+    else rudder -= copysignf(decay, rudder);
   }
 }
 
