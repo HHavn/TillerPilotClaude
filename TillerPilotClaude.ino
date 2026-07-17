@@ -100,6 +100,12 @@ unsigned long gpsTrimLastMs    = 0;
 #define GPS_TRIM_INTERVAL_MS  5000UL
 #define GPS_TRIM_FACTOR       0.5f
 
+// Dynamisk offsetZ-kalibrering baseret på akkumuleret GPS trim
+float         accumTrim        = 0.0f;   // sum af trim-korrektioner siden sidst justeret
+unsigned long offsetAdjLastMs  = 0;
+#define OFFSET_ADJUST_MS    30000UL      // juster hvert 30 sek
+#define OFFSET_LEARN_RATE     0.2f       // konservativ læringsrate (20% korrektion per runde)
+
 // State machine
 enum AppState { STANDBY, AKTIV };
 AppState appState = STANDBY;
@@ -211,6 +217,16 @@ void loadCalibration() {
   offsetZ = prefs.getFloat("offsetZ", 0.0f);
   prefs.end();
   Serial.printf("[GYRO] Offset Z fra NVS: %.2f LSB\n", offsetZ);
+}
+void saveOffsetZ() {
+  prefs.begin("gyro", true);
+  float stored = prefs.getFloat("offsetZ", offsetZ + 1.0f);
+  prefs.end();
+  if (fabsf(stored - offsetZ) < 0.05f) return;
+  prefs.begin("gyro", false);
+  prefs.putFloat("offsetZ", offsetZ);
+  prefs.end();
+  Serial.printf("[GYRO] offsetZ → NVS: %.2f LSB\n", offsetZ);
 }
 
 // ── Motor ─────────────────────────────────────────────────────────────────────
@@ -339,8 +355,8 @@ void sensorTask(void *pvParameters) {
       lastGyroMs = now;
       int16_t x, y, z;
       readRaw(x, y, z);
-      float yawRate = (z - offsetZ) * 0.00875f;
       xSemaphoreTake(navMutex, portMAX_DELAY);
+      float yawRate = (z - offsetZ) * 0.00875f;   // offsetZ under mutex (Core 1 kan opdatere)
       heading -= yawRate * dt;
       if (heading >= 360.0f) heading -= 360.0f;
       if (heading <    0.0f) heading += 360.0f;
@@ -562,6 +578,8 @@ void setState(AppState s) {
     pdActive         = true;
     headingDiffValid = false;
     gpsTrimLastMs    = 0;
+    accumTrim        = 0.0f;
+    offsetAdjLastMs  = 0;
     Serial.printf("[MODE] AKTIV  Målkurs: %.1f°\n", targetHeading);
   } else {
     pdActive = false;
@@ -784,9 +802,43 @@ void updateGpsTrim() {
   newH = heading;
   xSemaphoreGive(navMutex);
 
-  headingDiff = normalizeAngle(g.cog - newH);
+  headingDiff  = normalizeAngle(g.cog - newH);
+  accumTrim   += trim;   // akkumuler til offsetZ-justering (negativ = heading korrigeret op)
 
-  Serial.printf("[TRIM] trimValue:%.2f°  trim:%.2f°  heading→%.1f°\n", trimValue, trim, newH);
+  Serial.printf("[TRIM] trimValue:%.2f°  trim:%.2f°  heading→%.1f°  accumTrim:%.3f°\n",
+    trimValue, trim, newH, accumTrim);
+}
+
+// ── Dynamisk offsetZ-justering baseret på akkumuleret GPS trim ────────────────
+// Matematikken: accumTrim = GPS_TRIM_FACTOR * faktisk_drift  →
+//   driftRate [°/s] = accumTrim / (GPS_TRIM_FACTOR * dt)
+//   offsetDelta [LSB] = -driftRate / 0.00875  (modsat fortegn: pos drift → øg offsetZ)
+void updateOffsetFromTrim() {
+  if (!pdActive) { accumTrim = 0; offsetAdjLastMs = 0; return; }
+
+  unsigned long now = millis();
+  if (offsetAdjLastMs == 0) { offsetAdjLastMs = now; return; }
+  if (now - offsetAdjLastMs < OFFSET_ADJUST_MS) return;
+
+  float dt = (now - offsetAdjLastMs) / 1000.0f;
+  offsetAdjLastMs = now;
+
+  float at  = accumTrim;
+  accumTrim = 0;
+
+  if (fabsf(at) < 0.01f) return;   // ubetydelig trim — ingen justering
+
+  float driftRate   = at / (GPS_TRIM_FACTOR * dt);
+  float offsetDelta = constrain(-OFFSET_LEARN_RATE * driftRate / 0.00875f, -3.0f, 3.0f);
+
+  xSemaphoreTake(navMutex, portMAX_DELAY);
+  offsetZ += offsetDelta;
+  xSemaphoreGive(navMutex);
+
+  Serial.printf("[GYRODRIFT] AccumTrim:%+.3f°  Drift:%+.4f°/s  ΔoffsetZ:%+.2f → %.2f LSB\n",
+    at, driftRate, offsetDelta, offsetZ);
+
+  saveOffsetZ();
 }
 
 // ── Loop ──────────────────────────────────────────────────────────────────────
@@ -797,6 +849,7 @@ void loop() {
   lastMs = now;
 
   updateGpsTrim();
+  updateOffsetFromTrim();
   handleButtons();
   updateMotor(dt);
   updateLED();
