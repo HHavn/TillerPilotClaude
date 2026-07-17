@@ -2,6 +2,8 @@
 #include <TinyGsmClient.h>
 #include <Wire.h>
 #include <Preferences.h>
+#include <string.h>
+#include <stdlib.h>
 
 // ── Gyro ──────────────────────────────────────────────────────────────────────
 #define GYRO_ADDR   0x69
@@ -250,22 +252,46 @@ String sendRawAT(const char *cmd, unsigned long timeoutMs = 2000, bool verbose =
   return resp;
 }
 
-String getField(const String &s, int idx) {
-  int start = 0;
-  for (int i = 0; i < idx; i++) {
-    start = s.indexOf(',', start);
-    if (start < 0) return "";
-    start++;
+// Fast-path varianter uden String — bruges i sensorTask's 3 Hz GPS-poll for at
+// undgå heap-fragmentering ved mange timers sejlads (String-alloc hvert poll).
+size_t sendRawATBuf(const char *cmd, char *outBuf, size_t bufSize, unsigned long timeoutMs = 2000, bool verbose = true) {
+  while (SerialAT.available()) SerialAT.read();
+  if (verbose) { Serial.print("[AT] -> "); Serial.println(cmd); }
+  SerialAT.println(cmd);
+  size_t len = 0;
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs && len < bufSize - 1) {
+    while (SerialAT.available() && len < bufSize - 1) {
+      outBuf[len++] = (char)SerialAT.read();
+    }
+    outBuf[len] = '\0';
+    if (strstr(outBuf, "OK\r\n") || strstr(outBuf, "ERROR\r\n")) break;
+    vTaskDelay(1);
   }
-  int end = s.indexOf(',', start);
-  if (end < 0) end = s.length();
-  return s.substring(start, end);
+  outBuf[len] = '\0';
+  if (verbose) { Serial.print("[AT] <- "); Serial.println(len ? outBuf : "(ingen svar)"); }
+  return len;
 }
 
-float applyHemi(const String &raw, const String &hemi) {
-  if (!raw.length()) return 0;
-  float v = raw.toFloat();
-  if (hemi == "S" || hemi == "W") v = -v;
+bool getFieldBuf(const char *s, int idx, char *out, size_t outSize) {
+  const char *p = s;
+  for (int i = 0; i < idx; i++) {
+    p = strchr(p, ',');
+    if (!p) { out[0] = '\0'; return false; }
+    p++;
+  }
+  const char *end = strchr(p, ',');
+  size_t len = end ? (size_t)(end - p) : strlen(p);
+  if (len >= outSize) len = outSize - 1;
+  memcpy(out, p, len);
+  out[len] = '\0';
+  return true;
+}
+
+float applyHemiBuf(const char *raw, const char *hemi) {
+  if (!raw[0]) return 0;
+  float v = atof(raw);
+  if (hemi[0] == 'S' || hemi[0] == 'W') v = -v;
   return v;
 }
 
@@ -372,24 +398,29 @@ void sensorTask(void *pvParameters) {
     // ── GPS 3 Hz (300 ms AT-timeout < 333 ms interval → altid gyro-tid imellem)
     if (now - lastGpsMs >= 333) {
       lastGpsMs = now;
-      String resp = sendRawAT("AT+CGNSSINFO", 300, false);
-      int idx = resp.indexOf("+CGNSSINFO:");
-      if (idx >= 0) {
-        String f = resp.substring(idx + 11); f.trim();
+      char atBuf[220];
+      sendRawATBuf("AT+CGNSSINFO", atBuf, sizeof(atBuf), 300, false);
+      char *info = strstr(atBuf, "+CGNSSINFO:");
+      if (info) {
+        info += 11;
+        while (*info == ' ') info++;
         GpsData g;
-        g.sats = getField(f, 1).toInt();
-        String latRaw = getField(f, 5), latH = getField(f, 6);
-        String lonRaw = getField(f, 7), lonH = getField(f, 8);
-        String cogRaw = getField(f, 13);
-        String sogRaw = getField(f, 12);
-        if (latRaw.length() && lonRaw.length()) {
+        char field[16], latRaw[16], latH[4], lonRaw[16], lonH[4], cogRaw[16], sogRaw[16];
+        getFieldBuf(info, 1, field, sizeof(field));  g.sats = atoi(field);
+        getFieldBuf(info, 5, latRaw, sizeof(latRaw));
+        getFieldBuf(info, 6, latH,   sizeof(latH));
+        getFieldBuf(info, 7, lonRaw, sizeof(lonRaw));
+        getFieldBuf(info, 8, lonH,   sizeof(lonH));
+        getFieldBuf(info, 13, cogRaw, sizeof(cogRaw));
+        getFieldBuf(info, 12, sogRaw, sizeof(sogRaw));
+        if (latRaw[0] && lonRaw[0]) {
           g.valid    = true;
-          g.lat      = applyHemi(latRaw, latH);
-          g.lon      = applyHemi(lonRaw, lonH);
-          g.sogValid = sogRaw.length() > 0;
-          g.sog      = g.sogValid ? sogRaw.toFloat() : 0.0f;
-          g.cogValid = cogRaw.length() > 0 && g.sogValid && g.sog > MIN_SOG;
-          g.cog      = g.cogValid ? cogRaw.toFloat() : 0.0f;
+          g.lat      = applyHemiBuf(latRaw, latH);
+          g.lon      = applyHemiBuf(lonRaw, lonH);
+          g.sogValid = sogRaw[0] != '\0';
+          g.sog      = g.sogValid ? atof(sogRaw) : 0.0f;
+          g.cogValid = cogRaw[0] != '\0' && g.sogValid && g.sog > MIN_SOG;
+          g.cog      = g.cogValid ? atof(cogRaw) : 0.0f;
           if (g.cogValid) {
             float diff = fabsf(g.cog - cogRef);
             if (diff > 180.0f) diff = 360.0f - diff;
@@ -467,8 +498,13 @@ void printStatus() {
   GpsData g;
   if (xSemaphoreTake(gpsMutex, 0) == pdTRUE) { g = gpsData; xSemaphoreGive(gpsMutex); }
 
+  float h;
+  xSemaphoreTake(navMutex, portMAX_DELAY);
+  h = heading;
+  xSemaphoreGive(navMutex);
+
   Serial.printf("[NAV] Kurs:%6.1f  Ror:%+5.1f  Temp:%.1fC  GPS:%s COG:%.1f SOG:%.1fkn\n",
-    heading, rudder, cachedTempC,
+    h, rudder, cachedTempC,
     g.valid ? "FIX" : "---", g.cog, g.sog);
 }
 
@@ -555,11 +591,9 @@ void updatePD(float dt) {
   lastError = error;
 
   if (output > 0 && rudder < RUDDER_MAX) {
-    if (!motorOn) motorStartMs = millis();
-    motorUD();
+    if (!motorOn || (!motorDir && minDone)) { motorStartMs = millis(); motorUD(); }
   } else if (output < 0 && rudder > -RUDDER_MAX) {
-    if (!motorOn) motorStartMs = millis();
-    motorIND();
+    if (!motorOn || (motorDir && minDone)) { motorStartMs = millis(); motorIND(); }
   } else if (minDone) {
     motorStop();
   }
@@ -831,12 +865,14 @@ void updateOffsetFromTrim() {
   float driftRate   = at / (GPS_TRIM_FACTOR * dt);
   float offsetDelta = constrain(-OFFSET_LEARN_RATE * driftRate / 0.00875f, -3.0f, 3.0f);
 
+  float newOffsetZ;
   xSemaphoreTake(navMutex, portMAX_DELAY);
   offsetZ += offsetDelta;
+  newOffsetZ = offsetZ;
   xSemaphoreGive(navMutex);
 
   Serial.printf("[GYRODRIFT] AccumTrim:%+.3f°  Drift:%+.4f°/s  ΔoffsetZ:%+.2f → %.2f LSB\n",
-    at, driftRate, offsetDelta, offsetZ);
+    at, driftRate, offsetDelta, newOffsetZ);
 
   saveOffsetZ();
 }
