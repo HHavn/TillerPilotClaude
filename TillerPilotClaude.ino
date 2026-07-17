@@ -97,8 +97,8 @@ float lastError     = 0.0f;
 float         headingDiff      = 0.0f;
 bool          headingDiffValid = false;
 unsigned long gpsTrimLastMs    = 0;
-#define GPS_TRIM_INTERVAL_MS  10000UL
-#define GPS_TRIM_FACTOR        0.2f
+#define GPS_TRIM_INTERVAL_MS  5000UL
+#define GPS_TRIM_FACTOR       0.5f
 
 // State machine
 enum AppState { STANDBY, AKTIV };
