@@ -49,6 +49,8 @@ struct GpsData {
 };
 GpsData gpsData;
 SemaphoreHandle_t gpsMutex;
+SemaphoreHandle_t navMutex;   // beskytter heading (Core 0 skriver, Core 1 læser/justerer)
+float             cachedTempC = 25.0f;
 
 // ── State ─────────────────────────────────────────────────────────────────────
 Preferences   prefs;
@@ -316,66 +318,94 @@ void setupModem() {
   Serial.println("[GPS] Setup færdig");
 }
 
-// ── GPS task (Core 0) ─────────────────────────────────────────────────────────
-void gpsTask(void *pvParameters) {
+// ── Sensor task (Core 0): gyro 50Hz + GPS 3Hz ────────────────────────────────
+void sensorTask(void *pvParameters) {
   setupModem();
-  unsigned long lastPrint = 0;
 
-  float         cogRef        = -1.0f;   // COG ved start af stabilitetsvindue
+  unsigned long lastGyroMs   = millis();
+  unsigned long lastTempMs   = millis();
+  unsigned long lastGpsMs    = 0;      // 0 → poll GPS straks ved første iteration
+  unsigned long lastPrintMs  = 0;
+
+  float         cogRef        = -1.0f;
   unsigned long cogStableFrom = 0;
 
   for (;;) {
-    String resp = sendRawAT("AT+CGNSSINFO", 2000, false);
-    int idx = resp.indexOf("+CGNSSINFO:");
-    if (idx >= 0) {
-      String f = resp.substring(idx + 11); f.trim();
-      GpsData g;
-      g.sats = getField(f, 1).toInt();
-      String latRaw = getField(f, 5), latH = getField(f, 6);
-      String lonRaw = getField(f, 7), lonH = getField(f, 8);
-      String cogRaw = getField(f, 13);
-      String sogRaw = getField(f, 12);
-      if (latRaw.length() && lonRaw.length()) {
-        g.valid    = true;
-        g.lat      = applyHemi(latRaw, latH);
-        g.lon      = applyHemi(lonRaw, lonH);
-        g.sogValid = sogRaw.length() > 0;
-        g.sog      = g.sogValid ? sogRaw.toFloat() : 0.0f;
-        g.cogValid = cogRaw.length() > 0 && g.sogValid && g.sog > MIN_SOG;
-        g.cog      = g.cogValid ? cogRaw.toFloat() : 0.0f;
+    unsigned long now = millis();
 
-        // COG stabilitetscheck: stabil ±5° i 10 sek
-        if (g.cogValid) {
-          float diff = fabsf(g.cog - cogRef);
-          if (diff > 180.0f) diff = 360.0f - diff;   // wrap
-          if (cogRef < 0.0f || diff > 5.0f) {
-            cogRef        = g.cog;
-            cogStableFrom = millis();
+    // ── Gyro 50 Hz ────────────────────────────────────────────────────────────
+    if (now - lastGyroMs >= 20) {
+      float dt   = (now - lastGyroMs) / 1000.0f;
+      lastGyroMs = now;
+      int16_t x, y, z;
+      readRaw(x, y, z);
+      float yawRate = (z - offsetZ) * 0.00875f;
+      xSemaphoreTake(navMutex, portMAX_DELAY);
+      heading -= yawRate * dt;
+      if (heading >= 360.0f) heading -= 360.0f;
+      if (heading <    0.0f) heading += 360.0f;
+      xSemaphoreGive(navMutex);
+    }
+
+    // ── Temperatur hvert 5. sek ───────────────────────────────────────────────
+    if (now - lastTempMs >= 5000) {
+      lastTempMs  = now;
+      cachedTempC = readTempC();
+    }
+
+    // ── GPS 3 Hz (300 ms AT-timeout < 333 ms interval → altid gyro-tid imellem)
+    if (now - lastGpsMs >= 333) {
+      lastGpsMs = now;
+      String resp = sendRawAT("AT+CGNSSINFO", 300, false);
+      int idx = resp.indexOf("+CGNSSINFO:");
+      if (idx >= 0) {
+        String f = resp.substring(idx + 11); f.trim();
+        GpsData g;
+        g.sats = getField(f, 1).toInt();
+        String latRaw = getField(f, 5), latH = getField(f, 6);
+        String lonRaw = getField(f, 7), lonH = getField(f, 8);
+        String cogRaw = getField(f, 13);
+        String sogRaw = getField(f, 12);
+        if (latRaw.length() && lonRaw.length()) {
+          g.valid    = true;
+          g.lat      = applyHemi(latRaw, latH);
+          g.lon      = applyHemi(lonRaw, lonH);
+          g.sogValid = sogRaw.length() > 0;
+          g.sog      = g.sogValid ? sogRaw.toFloat() : 0.0f;
+          g.cogValid = cogRaw.length() > 0 && g.sogValid && g.sog > MIN_SOG;
+          g.cog      = g.cogValid ? cogRaw.toFloat() : 0.0f;
+          if (g.cogValid) {
+            float diff = fabsf(g.cog - cogRef);
+            if (diff > 180.0f) diff = 360.0f - diff;
+            if (cogRef < 0.0f || diff > 5.0f) {
+              cogRef        = g.cog;
+              cogStableFrom = millis();
+            }
+            g.cogStable = (millis() - cogStableFrom >= 10000);
+          } else {
+            cogRef        = -1.0f;
+            cogStableFrom = 0;
+            g.cogStable   = false;
           }
-          g.cogStable = (millis() - cogStableFrom >= 10000);
-        } else {
-          cogRef        = -1.0f;
-          cogStableFrom = 0;
-          g.cogStable   = false;
         }
-      }
-      g.lastUpdateMs = millis();
-      if (xSemaphoreTake(gpsMutex, portMAX_DELAY) == pdTRUE) {
-        gpsData = g;
-        xSemaphoreGive(gpsMutex);
-      }
-
-      if (millis() - lastPrint >= 1000) {
-        lastPrint = millis();
-        if (g.valid) {
-          Serial.printf("[GPS] Fix  Lat:%.5f Lon:%.5f COG:%.1f%s SOG:%.1fkn Sats:%d\n",
-            g.lat, g.lon, g.cog, g.cogStable ? "*" : "?", g.sog, g.sats);
-        } else {
-          Serial.printf("[GPS] Søger... Sats:%d\n", g.sats);
+        g.lastUpdateMs = millis();
+        if (xSemaphoreTake(gpsMutex, portMAX_DELAY) == pdTRUE) {
+          gpsData = g;
+          xSemaphoreGive(gpsMutex);
+        }
+        unsigned long t = millis();
+        if (t - lastPrintMs >= 1000) {
+          lastPrintMs = t;
+          if (g.valid)
+            Serial.printf("[GPS] Fix  Lat:%.5f Lon:%.5f COG:%.1f%s SOG:%.1fkn Sats:%d\n",
+              g.lat, g.lon, g.cog, g.cogStable ? "*" : "?", g.sog, g.sats);
+          else
+            Serial.printf("[GPS] Søger... Sats:%d\n", g.sats);
         }
       }
     }
-    vTaskDelay(250 / portTICK_PERIOD_MS);
+
+    vTaskDelay(1);
   }
 }
 
@@ -403,8 +433,9 @@ void setup() {
   }
   loadPDGains();
 
+  navMutex = xSemaphoreCreateMutex();
   gpsMutex = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(gpsTask, "GPSTask", 8192, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(sensorTask, "SensorTask", 10240, NULL, 1, NULL, 0);
 
   lastMs = millis();
   Serial.println("[BOOT] Klar.");
@@ -421,7 +452,7 @@ void printStatus() {
   if (xSemaphoreTake(gpsMutex, 0) == pdTRUE) { g = gpsData; xSemaphoreGive(gpsMutex); }
 
   Serial.printf("[NAV] Kurs:%6.1f  Ror:%+5.1f  Temp:%.1fC  GPS:%s COG:%.1f SOG:%.1fkn\n",
-    heading, rudder, readTempC(),
+    heading, rudder, cachedTempC,
     g.valid ? "FIX" : "---", g.cog, g.sog);
 }
 
@@ -478,7 +509,11 @@ float normalizeAngle(float a) {
 }
 
 void updatePD(float dt) {
-  float error = normalizeAngle(targetHeading - heading);
+  float h;
+  xSemaphoreTake(navMutex, portMAX_DELAY);
+  h = heading;
+  xSemaphoreGive(navMutex);
+  float error = normalizeAngle(targetHeading - h);
   static unsigned long motorStartMs = 0;
   bool minDone = !motorOn || (millis() - motorStartMs >= 200UL);
 
@@ -519,7 +554,9 @@ void setState(AppState s) {
   if (s == appState) return;
   appState = s;
   if (s == AKTIV) {
-    targetHeading    = heading;
+    xSemaphoreTake(navMutex, portMAX_DELAY);
+    targetHeading = heading;
+    xSemaphoreGive(navMutex);
     lastError        = 0.0f;
     rudder           = 0.0f;
     pdActive         = true;
@@ -652,15 +689,16 @@ void handleButtons() {
   }
 
   if (appState == AKTIV) {
+    float h; xSemaphoreTake(navMutex, portMAX_DELAY); h = heading; xSemaphoreGive(navMutex);
     if (kb2Changed && kb2Stable == LOW) {
       targetHeading = fmod(targetHeading + COURSE_NUDGE + 360.0f, 360.0f);
-      lastError = normalizeAngle(targetHeading - heading);
+      lastError = normalizeAngle(targetHeading - h);
       if (headingDiffValid) headingDiff = normalizeAngle(headingDiff - COURSE_NUDGE);
       Serial.printf("[NAV] Målkurs SB → %.1f°\n", targetHeading);
     }
     if (kb1Changed && kb1Stable == LOW) {
       targetHeading = fmod(targetHeading - COURSE_NUDGE + 360.0f, 360.0f);
-      lastError = normalizeAngle(targetHeading - heading);
+      lastError = normalizeAngle(targetHeading - h);
       if (headingDiffValid) headingDiff = normalizeAngle(headingDiff + COURSE_NUDGE);
       Serial.printf("[NAV] Målkurs BB → %.1f°\n", targetHeading);
     }
@@ -717,13 +755,18 @@ void updateGpsTrim() {
 
   if (!g.cogValid) { headingDiffValid = false; return; }
 
-  float currentDiff = normalizeAngle(g.cog - heading);
+  float h;
+  xSemaphoreTake(navMutex, portMAX_DELAY);
+  h = heading;
+  xSemaphoreGive(navMutex);
+
+  float currentDiff = normalizeAngle(g.cog - h);
 
   if (!headingDiffValid) {
     headingDiff      = currentDiff;
     headingDiffValid = true;
     gpsTrimLastMs    = millis();
-    Serial.printf("[TRIM] Init: GPS:%.1f  heading:%.1f  diff:%.1f°\n", g.cog, heading, headingDiff);
+    Serial.printf("[TRIM] Init: GPS:%.1f  heading:%.1f  diff:%.1f°\n", g.cog, h, headingDiff);
     return;
   }
 
@@ -733,23 +776,17 @@ void updateGpsTrim() {
   float trimValue = normalizeAngle(headingDiff - currentDiff);
   float trim      = GPS_TRIM_FACTOR * trimValue;
 
+  float newH;
+  xSemaphoreTake(navMutex, portMAX_DELAY);
   heading -= trim;
   if (heading >= 360.0f) heading -= 360.0f;
   if (heading <    0.0f) heading += 360.0f;
+  newH = heading;
+  xSemaphoreGive(navMutex);
 
-  headingDiff = normalizeAngle(g.cog - heading);
+  headingDiff = normalizeAngle(g.cog - newH);
 
-  Serial.printf("[TRIM] trimValue:%.2f°  trim:%.2f°  heading→%.1f°\n", trimValue, trim, heading);
-}
-
-// ── Heading (gyro only) ───────────────────────────────────────────────────────
-void updateHeading(float dt) {
-  int16_t x, y, z;
-  readRaw(x, y, z);
-  float yawRate = (z - offsetZ) * 0.00875f;
-  heading -= yawRate * dt;
-  if (heading >= 360.0f) heading -= 360.0f;
-  if (heading <    0.0f) heading += 360.0f;
+  Serial.printf("[TRIM] trimValue:%.2f°  trim:%.2f°  heading→%.1f°\n", trimValue, trim, newH);
 }
 
 // ── Loop ──────────────────────────────────────────────────────────────────────
@@ -759,7 +796,6 @@ void loop() {
   float dt = (now - lastMs) / 1000.0f;
   lastMs = now;
 
-  updateHeading(dt);
   updateGpsTrim();
   handleButtons();
   updateMotor(dt);
