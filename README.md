@@ -1,6 +1,6 @@
 # TillerPilotClaude
 
-ESP32 tiller autopilot til 8m sejlbåd. DC-motor på tillerarm holder kurs via PD-regulator. Heading beregnes fra gyro; GPS trimmer driften periodisk.
+ESP32 tiller autopilot til 8m sejlbåd. DC-motor på tillerarm holder kurs via PD-regulator. Heading beregnes fra gyro; GPS trimmer driften periodisk og justerer automatisk gyro-offset over tid.
 
 ---
 
@@ -41,9 +41,10 @@ motorStop() // UD=LOW,  IND=HIGH → stop
 ## Arkitektur
 
 - Enkelt `.ino`-fil
-- FreeRTOS: **Core 0** = `gpsTask` (AT-kommandoer, COG/SOG parsing)
-- **Core 1** = main loop (gyro, GPS trim, PD, motor, LED, knapper)
-- `xSemaphoreCreateMutex()` beskytter delt `GpsData`-struct
+- FreeRTOS **Core 0** = `sensorTask`: gyro 50 Hz + temperatur hvert 5. sek + GPS 3 Hz (AT+CGNSSINFO, 300 ms timeout)
+- FreeRTOS **Core 1** = main `loop()`: GPS trim, dynamisk offsetZ-kalibrering, PD, motor, LED, knapper
+- `navMutex` beskytter `heading` og `offsetZ` (Core 0 skriver, Core 1 læser/justerer)
+- `gpsMutex` beskytter delt `GpsData`-struct
 
 ---
 
@@ -63,11 +64,12 @@ Korrigerer gyro-drift uden at blande GPS direkte ind i heading-beregningen:
 Ved første valid GPS i AKTIV:
   headingDiff = normalizeAngle(gps.cog - heading)
 
-Hvert 10 sek (med valid GPS):
+Hvert 5 sek (med valid GPS, SOG > 0.5 kn):
   currentDiff = normalizeAngle(gps.cog - heading)
   trimValue   = normalizeAngle(headingDiff - currentDiff)
-  heading    -= 0.2 * trimValue
+  heading    -= 0.5 * trimValue
   headingDiff = normalizeAngle(gps.cog - heading)
+  accumTrim  += trim
 ```
 
 - GPS mistes → `headingDiffValid = false` → ny reference ved næste GPS fix
@@ -75,6 +77,26 @@ Hvert 10 sek (med valid GPS):
 - Nudge `-`: `targetHeading -= 2`, `headingDiff += 2`
 
 `normalizeAngle()` håndterer wrap ved 0°/360°.
+
+Serial: `[TRIM] trimValue:X°  trim:Y°  heading→Z°  accumTrim:W°`
+
+---
+
+## Dynamisk Gyro-kalibrering
+
+Hvert 30. sek (i AKTIV, med valid GPS) justeres `offsetZ` automatisk ud fra akkumuleret GPS trim:
+
+```
+driftRate  = accumTrim / (GPS_TRIM_FACTOR * dt)    // [°/s]
+offsetDelta = -0.2 * driftRate / 0.00875            // [LSB], capped ±3
+offsetZ    += offsetDelta                           // under navMutex
+```
+
+- Gem til NVS (namespace `"gyro"`, tolerance 0.05 LSB)
+- Konvergerer: ~67% korrekt efter 2.5 min, ~99% efter 10 min sejlads
+- Næste boot starter med bedre kalibrering → kortere indsvingning
+
+Serial: `[GYRODRIFT] AccumTrim:X°  Drift:Y°/s  ΔoffsetZ:Z → W LSB`
 
 ---
 
@@ -87,8 +109,8 @@ output = kp * error + kd * (error - lastError) / dt - kr * rudder
 
 - `kr * rudder`: ror-feedback — bremser motor proportionalt med rorvinkel, giver naturlig kontra-styring inden båden når målkurs
 - Deadzone: 2° — motor stopper når `|error| < 2°`
-- Min motor run-tid: 1000 ms per aktivering (undertrykker oscillation nær deadzone)
-- Retningsskift (UD↔IND) sker øjeblikkeligt uanset min-tid
+- Min motor run-tid: 200 ms per aktivering
+- Retningsskift (UD↔IND) respekterer min-tid
 
 ## Trinløs Gain Scheduling
 
@@ -96,9 +118,9 @@ KP, KD og KR interpoleres lineært med SOG:
 
 | SOG | KP | KD | KR |
 |-----|-----|-----|-----|
-| ≤ 1.5 kn | `kpLo` (0.8) | `kdLo` (0.5) | `krLo` (0.2) |
-| 3.25 kn | 1.2 | 0.8 | 0.3 |
-| ≥ 5.0 kn | `kpHi` (1.6) | `kdHi` (1.1) | `krHi` (0.4) |
+| ≤ 1.5 kn | `kpLo` (0.8) | `kdLo` (0.5) | `krLo` (0.4) |
+| 3.25 kn | 1.2 | 0.8 | 0.6 |
+| ≥ 5.0 kn | `kpHi` (1.6) | `kdHi` (1.1) | `krHi` (0.8) |
 
 Ingen GPS-fix → SOG default = 3.25 kn (midtpunkt).
 
@@ -197,33 +219,34 @@ Trigger: begge knapper 8 sek
 
 ## NVS Storage
 
-| Namespace | Nøgle | Indhold |
-|-----------|-------|---------|
-| `"gyro"` | `offsetZ` | Gyro Z-akse offset (LSB) |
-| `"pd"` | `kpLo`, `kpHi` | KP gain ankerpunkter |
-| `"pd"` | `kdLo`, `kdHi` | KD gain ankerpunkter |
-| `"pd"` | `krLo`, `krHi` | KR gain ankerpunkter |
-| `"pd"` | `trim` | Adaptiv gainTrim |
+| Namespace | Nøgle | Indhold | Tolerance |
+|-----------|-------|---------|-----------|
+| `"gyro"` | `offsetZ` | Gyro Z-akse offset (LSB) — opdateres dynamisk under sejlads | 0.05 |
+| `"pd"` | `kpLo`, `kpHi` | KP gain ankerpunkter | 0.005 |
+| `"pd"` | `kdLo`, `kdHi` | KD gain ankerpunkter | 0.005 |
+| `"pd"` | `krLo`, `krHi` | KR gain ankerpunkter | 0.005 |
+| `"pd"` | `trim` | Adaptiv gainTrim | 0.005 |
 
-**Skrivepolitik:** læs altid først — skriv kun hvis forskellig (tolerance 0.005 for gains, 0.05 LSB for gyro).
+**Skrivepolitik:** læs altid først — skriv kun hvis forskellig.
 
 ---
 
 ## Serial output
 
 ```
-[BOOT]   TillerPilotClaude ===
-[GYRO]   Offset Z fra NVS: 12.34 LSB
-[PD]     Gains: KP 0.80-1.60  KD 0.50-1.10  KR 0.20-0.40  Trim:1.00
-[GPS]    Fix  Lat:55.12345 Lon:10.12345 COG:182.3* SOG:3.2kn Sats:8
-[NAV]    Kurs: 182.1  Ror: +3.2  Temp:24.1C  GPS:FIX COG:182.3 SOG:3.2kn
-[MODE]   AKTIV  Målkurs: 182.1°
-[TRIM]   Init: GPS:182.3  heading:180.1  diff:2.2°
-[NAV]    Målkurs SB → 184.1°
-[TRIM]   trimValue:1.20°  trim:0.24°  heading→180.4°
-[ADAPT]  RMS:2.3°  Kryds:0.12/s  Trim:1.00
-[PD]     Gemt: KP 0.80-1.60  KD 0.50-1.10  KR 0.20-0.40
-[RESET]  Factory reset — sletter NVS...
+=== TillerPilotClaude ===
+[GYRO]      Offset Z fra NVS: 12.34 LSB
+[PD]        Gains: KP 0.80-1.60  KD 0.50-1.10  KR 0.40-0.80  Trim:1.00
+[GPS]       Fix  Lat:55.12345 Lon:10.12345 COG:182.3* SOG:3.2kn Sats:8
+[NAV]       Kurs: 182.1  Ror:+3.2  Temp:24.1C  GPS:FIX COG:182.3 SOG:3.2kn
+[MODE]      AKTIV  Målkurs: 182.1°
+[TRIM]      Init: GPS:182.3  heading:180.1  diff:2.2°
+[NAV]       Målkurs SB → 184.1°
+[TRIM]      trimValue:1.20°  trim:0.60°  heading→180.7°  accumTrim:-0.60°
+[GYRODRIFT] AccumTrim:-3.60°  Drift:+0.024°/s  ΔoffsetZ:+0.55 → 12.89 LSB
+[GYRO]      offsetZ → NVS: 12.89 LSB
+[ADAPT]     RMS:2.3°  Kryds:0.12/s  Trim:1.00
+[RESET]     Factory reset — sletter NVS...
 ```
 
 ---
@@ -236,3 +259,4 @@ Start med fabriksindstillinger. Observér `[ADAPT]`-linjer:
 - **RMS fejl høj** (>8°): `gainTrim` øges automatisk. Kan øge `kpLo` ved lav hastighed.
 - **Overshooting**: øg `kdLo`/`kdHi` eller sænk `krLo`/`krHi`.
 - **Motor kører for lidt**: sænk `krLo`/`krHi` (giver mere rorslag per fejlgrad).
+- **Gyro drift ses i `[GYRODRIFT]`**: efter ~10 min sejlads konvergerer offsetZ automatisk.

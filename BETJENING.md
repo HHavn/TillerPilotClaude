@@ -22,6 +22,8 @@
 - LED blinker hurtigt i 10 sek — hold båden stille
 - Slæk knapper — klar
 
+> Enheden husker kalibreringen. Under sejlads justeres gyro-offset automatisk vha. GPS, så kalibreringen bliver bedre og bedre for hvert sejl.
+
 ---
 
 ## STANDBY — manuel styring
@@ -42,7 +44,7 @@ Hold begge knapper i **300 ms** → LED lyser konstant → **AKTIV**
 
 Autopiloten husker den aktuelle kurs som målkurs.
 
-Vent til LED lyser konstant og stabilt — GPS-fix er bekræftet.
+GPS-trim starter automatisk når GPS har fix og fart > 0.5 kn. Gyro-offset justeres automatisk hvert 30. sek baseret på GPS-data.
 
 ---
 
@@ -74,8 +76,8 @@ LED blinker (1–6 blink = aktuel parameter):
 
 | Blink | Parameter | Funktion |
 |-------|-----------|----------|
-| 1 blink | KP_LO | Gain ved lav fart (< 1.5 kn) |
-| 2 blink | KP_HI | Gain ved høj fart (> 5 kn) |
+| 1 blink | KP_LO | Styrekraft ved lav fart (< 1.5 kn) |
+| 2 blink | KP_HI | Styrekraft ved høj fart (> 5 kn) |
 | 3 blink | KD_LO | Dæmpning ved lav fart |
 | 4 blink | KD_HI | Dæmpning ved høj fart |
 | 5 blink | KR_LO | Ror-feedback ved lav fart |
@@ -101,7 +103,7 @@ Kun muligt i STANDBY. Hold begge knapper i **8 sek**.
 
 LED blinker hurtigt i 3 sek → genstarter med fabriksindstillinger.
 
-Nulstiller: gains, adaptiv trim og gyro-kalibrering.
+Nulstiller: gains, adaptiv trim og gyro-kalibrering (inkl. automatisk justeret offset).
 
 ---
 
@@ -131,6 +133,8 @@ Nulstiller: gains, adaptiv trim og gyro-kalibrering.
 **Motor kører hele vejen ud**
 → Øg KR via PD-menu
 
-**Autopilot holder forkert kurs**
-→ Deaktivér, ret kursen manuelt i STANDBY, aktivér igen
-→ GPS-trim korrigerer gradvist gyro-drift — virker bedst med stabilt GPS-fix
+**Autopilot holder forkert kurs / gyro driver**
+→ GPS-trim korrigerer automatisk hvert 5. sek (kræver fart > 0.5 kn og GPS-fix)
+→ Gyro-offset justeres automatisk hvert 30. sek under sejlads
+→ Deaktivér, ret kursen manuelt i STANDBY, aktivér igen hvis drift er stor
+→ Efter 10 min. sejlads med GPS-fix er gyro-offset fuldt indlært og gemt til næste gang

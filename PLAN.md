@@ -40,10 +40,14 @@ Ror dead reckoning: `RUDDER_RATE = 4.29°/s`, `RUDDER_MAX = 30°`
 
 Enkelt `.ino`-fil, FreeRTOS dual-core:
 
-- **Core 0**: `gpsTask` — AT-kommandoer til modem, parser COG/SOG/pos, opdaterer `GpsData` via mutex
-- **Core 1**: main `loop()` — gyro, GPS trim, PD, motor, LED, knapper
+- **Core 0**: `sensorTask` — gyro 50 Hz (readRaw + heading under navMutex), temperatur hvert 5. sek (cachedTempC), GPS 3 Hz (AT+CGNSSINFO, 300 ms timeout, parser COG/SOG/pos → gpsMutex)
+- **Core 1**: main `loop()` — GPS trim, dynamisk offsetZ-kalibrering, PD, motor, LED, knapper
 
-`xSemaphoreCreateMutex()` beskytter delt `GpsData`-struct.
+Mutexes:
+- `navMutex`: beskytter `heading` og `offsetZ` (Core 0 skriver, Core 1 justerer)
+- `gpsMutex`: beskytter delt `GpsData`-struct
+
+Boot-rækkefølge: `Wire.begin()` → `gyro init` → `kalibrering/load` → `loadPDGains()` → `navMutex/gpsMutex` → `sensorTask` start
 
 ---
 
@@ -55,7 +59,7 @@ Kompas-korrekt: styrbord = stigende heading.
 heading -= yawRate * dt   // gyro Z negativ ved styrbord
 ```
 
-Heading er ren gyro-integration — starter ved 0° (relativ) og drifter langsomt. GPS-trim korrigerer driften periodisk.
+Heading er ren gyro-integration — starter ved 0° (relativ) og drifter langsomt. GPS-trim korrigerer driften periodisk; dynamisk offsetZ-kalibrering reducerer den over tid.
 
 ---
 
@@ -66,11 +70,13 @@ Korrigerer gyro-drift ved at sammenligne `heading` med GPS COG over tid.
 ```
 headingDiff  = normalizeAngle(gps.cog - heading)   // gem ved første valid GPS i AKTIV
                                                     // nulstilles hvis GPS mistes
-Hvert 10 sek:
+Hvert 5 sek (GPS_TRIM_INTERVAL_MS = 5000, GPS_TRIM_FACTOR = 0.5):
   currentDiff = normalizeAngle(gps.cog - heading)
   trimValue   = normalizeAngle(headingDiff - currentDiff)
-  heading    -= 0.2 * trimValue
-  headingDiff = normalizeAngle(gps.cog - heading)   // opdater reference
+  trim        = 0.5 * trimValue
+  heading    -= trim                                // under navMutex
+  headingDiff = normalizeAngle(gps.cog - heading)  // opdater reference
+  accumTrim  += trim
 ```
 
 **GPS mistes:** `headingDiffValid = false` — ny reference beregnes næste gang GPS er valid.
@@ -85,6 +91,22 @@ Kræver: `pdActive` + `cogValid` (SOG > 0.5 kn + fix gyldigt). `normalizeAngle()
 
 ---
 
+## Dynamisk Gyro-kalibrering (offsetZ)
+
+Hvert 30. sek i AKTIV beregnes gyro-driftrate fra akkumuleret GPS trim og `offsetZ` justeres:
+
+```
+driftRate   = accumTrim / (GPS_TRIM_FACTOR * dt)      // [°/s]
+offsetDelta = constrain(-0.2 * driftRate / 0.00875, -3, 3)  // [LSB]
+offsetZ    += offsetDelta                              // under navMutex
+```
+
+- Gem til NVS (`"gyro"` / `"offsetZ"`, tolerance 0.05 LSB) via `saveOffsetZ()`
+- Matematisk konvergens: 20% korrektion per 30 sek → ~99% korrekt efter 10 min sejlads
+- Nulstilles ved setState(AKTIV) og !pdActive
+
+---
+
 ## PD-regulator
 
 ```
@@ -94,8 +116,8 @@ output = kp * error + kd * (error - lastError) / dt - kr * rudder
 
 - `kr * rudder`: ror-feedback — naturlig kontra-styring inden målkurs nås
 - Deadzone: `PD_DEADZONE = 2°`
-- Min motor run-tid: 1000 ms (undertrykker oscillation nær deadzone)
-- Retningsskift sker øjeblikkeligt uanset min-tid
+- Min motor run-tid: 200 ms
+- Retningsskift respekterer min-tid
 
 ## Trinløs Gain Scheduling
 
@@ -115,7 +137,7 @@ Standardværdier:
 |-|--------------|--------------|
 | KP | 0.8 | 1.6 |
 | KD | 0.5 | 1.1 |
-| KR | 0.2 | 0.4 |
+| KR | 0.4 | 0.8 |
 
 Ingen GPS → SOG default = 3.25 kn.
 
@@ -183,7 +205,7 @@ Sletter NVS `"gyro"` og `"pd"` → 15 blink → `ESP.restart()`.
 
 | Namespace | Nøgle | Indhold | Tolerance |
 |-----------|-------|---------|-----------|
-| `"gyro"` | `offsetZ` | Gyro Z offset (LSB) | 0.05 |
+| `"gyro"` | `offsetZ` | Gyro Z offset (LSB) — justeres dynamisk under sejlads | 0.05 |
 | `"pd"` | `kpLo`, `kpHi` | KP ankerpunkter | 0.005 |
 | `"pd"` | `kdLo`, `kdHi` | KD ankerpunkter | 0.005 |
 | `"pd"` | `krLo`, `krHi` | KR ankerpunkter | 0.005 |
@@ -191,7 +213,7 @@ Sletter NVS `"gyro"` og `"pd"` → 15 blink → `ESP.restart()`.
 
 Skrivepolitik: læs altid først, skriv kun hvis forskellig.
 
-Boot-rækkefølge: `loadCalibration()` → `loadPDGains()` → GPS-task start.
+Boot-rækkefølge: `loadCalibration()` → `loadPDGains()` → mutexes → `sensorTask` start.
 
 ---
 
@@ -212,19 +234,21 @@ Boot-rækkefølge: `loadCalibration()` → `loadPDGains()` → GPS-task start.
 
 ```
 === TillerPilotClaude ===
-[GYRO]   Offset Z fra NVS: 12.34 LSB
-[PD]     Gains: KP 0.80-1.60  KD 0.50-1.10  KR 0.20-0.40  Trim:1.00
-[GPS]    Fix  Lat:55.12345 Lon:10.12345 COG:182.3* SOG:3.2kn Sats:8
-[NAV]    Kurs: 182.1  Ror:+3.2  Temp:24.1C  GPS:FIX COG:182.3 SOG:3.2kn
-[MODE]   AKTIV  Målkurs: 182.1°
-[TRIM]   Init: GPS:182.3  heading:180.1  diff:2.2°
-[NAV]    Målkurs SB → 184.1°
-[TRIM]   trimValue:1.20°  trim:0.24°  heading→180.4°
-[ADAPT]  RMS:2.3°  Kryds:0.12/s  Trim:1.00
-[ADAPT]  Trim → 0.95
-[PD]     Gemt: KP 0.80-1.60  KD 0.50-1.10  KR 0.20-0.40
-[RESET]  Factory reset — sletter NVS...
-[RESET]  Færdig — genstarter om 3 sek...
+[GYRO]      Offset Z fra NVS: 12.34 LSB
+[PD]        Gains: KP 0.80-1.60  KD 0.50-1.10  KR 0.40-0.80  Trim:1.00
+[GPS]       Fix  Lat:55.12345 Lon:10.12345 COG:182.3* SOG:3.2kn Sats:8
+[NAV]       Kurs: 182.1  Ror:+3.2  Temp:24.1C  GPS:FIX COG:182.3 SOG:3.2kn
+[MODE]      AKTIV  Målkurs: 182.1°
+[TRIM]      Init: GPS:182.3  heading:180.1  diff:2.2°
+[NAV]       Målkurs SB → 184.1°
+[TRIM]      trimValue:1.20°  trim:0.60°  heading→180.7°  accumTrim:-0.60°
+[GYRODRIFT] AccumTrim:-3.60°  Drift:+0.024°/s  ΔoffsetZ:+0.55 → 12.89 LSB
+[GYRO]      offsetZ → NVS: 12.89 LSB
+[ADAPT]     RMS:2.3°  Kryds:0.12/s  Trim:1.00
+[ADAPT]     Trim → 0.95
+[PD]        Gemt: KP 0.80-1.60  KD 0.50-1.10  KR 0.40-0.80
+[RESET]     Factory reset — sletter NVS...
+[RESET]     Færdig — genstarter om 3 sek...
 ```
 
 ---
@@ -233,10 +257,12 @@ Boot-rækkefølge: `loadCalibration()` → `loadPDGains()` → GPS-task start.
 
 | Fase | Status | Indhold |
 |------|--------|---------|
-| 1 — HW | Færdig | Gyro, motor, knapper, ror dead reckoning, LED, boot-kalibrering |
-| 2 — GPS | Færdig | AT+CGNSSINFO, Core 0 task, COG stabilitetscheck |
-| 3 — State machine | Færdig | STANDBY/AKTIV, LED mønstre, knap-timing |
-| 4 — PD | Færdig | PD-regulator, gain scheduling, PD-menu, NVS |
-| 5 — Adaptiv PD | Færdig | gainTrim, 10 sek analyse, NVS gem |
-| 6 — GPS trim | Færdig | headingDiff, 10 sek trim-cyklus, nudge-kompensation |
-| 7 — Systemtest | Udestår | Sejlads-test, gain-tuning, trim-faktor validering |
+| 1 — HW | ✅ Færdig | Gyro, motor, knapper, ror dead reckoning, LED, boot-kalibrering |
+| 2 — GPS | ✅ Færdig | AT+CGNSSINFO, modem-setup, COG/SOG parsing, stabilitetscheck |
+| 3 — State machine | ✅ Færdig | STANDBY/AKTIV, LED mønstre, knap-timing |
+| 4 — PD | ✅ Færdig | PD-regulator, gain scheduling, PD-menu, NVS |
+| 5 — Adaptiv PD | ✅ Færdig | gainTrim, 10 sek analyse, NVS gem |
+| 6 — GPS trim | ✅ Færdig | headingDiff, 5 sek trim-cyklus (50%), nudge-kompensation |
+| 7 — Dual-core sensor | ✅ Færdig | sensorTask Core 0: gyro+GPS, navMutex, cachedTempC |
+| 8 — Dynamisk kalibrering | ✅ Færdig | accumTrim → offsetZ-justering hvert 30 sek, NVS gem |
+| 9 — Systemtest | 🔲 Udestår | Sejlads-test, gain-tuning, validering af adaptive tærskler |
