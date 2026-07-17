@@ -40,7 +40,7 @@ Ror dead reckoning: `RUDDER_RATE = 4.29°/s`, `RUDDER_MAX = 30°`
 
 Enkelt `.ino`-fil, FreeRTOS dual-core:
 
-- **Core 0**: `sensorTask` — gyro 50 Hz (readRaw + heading under navMutex), temperatur hvert 5. sek (cachedTempC), GPS 3 Hz (AT+CGNSSINFO, 300 ms timeout, parser COG/SOG/pos → gpsMutex)
+- **Core 0**: `sensorTask` — gyro 50 Hz (readRaw + heading under navMutex), temperatur hvert 5. sek (cachedTempC), GPS 3 Hz (AT+CGNSSINFO, 300 ms timeout, parser COG/SOG/pos → gpsMutex). GPS-parsing bruger fixed char-buffere (`sendRawATBuf`/`getFieldBuf`/`applyHemiBuf`) i stedet for `String` for at undgå heap-fragmentering ⚠️ **Ikke sejlads-testet** (commit 9f5e547)
 - **Core 1**: main `loop()` — GPS trim, dynamisk offsetZ-kalibrering, PD, motor, LED, knapper
 
 Mutexes:
@@ -117,7 +117,7 @@ output = kp * error + kd * (error - lastError) / dt - kr * rudder
 - `kr * rudder`: ror-feedback — naturlig kontra-styring inden målkurs nås
 - Deadzone: `PD_DEADZONE = 2°`
 - Min motor run-tid: 200 ms
-- Retningsskift respekterer min-tid
+- Retningsskift respekterer min-tid ⚠️ **Ikke sejlads-testet** (commit 9f5e547) — samme logik blev tidligere reverted (967ce2c) pga. 2-sek oscillation ved 1000ms min-tid; nu 200ms, bør verificeres på vandet
 
 ## Trinløs Gain Scheduling
 
@@ -265,4 +265,4 @@ Boot-rækkefølge: `loadCalibration()` → `loadPDGains()` → mutexes → `sens
 | 6 — GPS trim | ✅ Færdig | headingDiff, 5 sek trim-cyklus (50%), nudge-kompensation |
 | 7 — Dual-core sensor | ✅ Færdig | sensorTask Core 0: gyro+GPS, navMutex, cachedTempC |
 | 8 — Dynamisk kalibrering | ✅ Færdig | accumTrim → offsetZ-justering hvert 30 sek, NVS gem |
-| 9 — Systemtest | 🔲 Udestår | Sejlads-test, gain-tuning, validering af adaptive tærskler |
+| 9 — Systemtest | 🔲 Udestår | Sejlads-test, gain-tuning, validering af adaptive tærskler, retningslås i PD (200ms), fixed-buffer GPS-parsing |
